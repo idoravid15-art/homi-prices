@@ -60,14 +60,16 @@ async function ftp(args, opts) {
 
 async function get(url) {
   if (url.startsWith('ftp://')) return ftp(['-m', '90', url], { encoding: 'buffer', maxBuffer: 512 << 20 });
+  let why = '';
   for (let i = 0; i < 2; i++) {
     try {
       const res = await fetch(url, { signal: AbortSignal.timeout(60000) });
       if (res.ok) return new Uint8Array(await res.arrayBuffer());
-    } catch {}
-    await new Promise(r => setTimeout(r, 2000 * (i + 1)));
+      why = `HTTP ${res.status}`;
+    } catch (e) { why = `${e.name}: ${e.message}${e.cause ? ` (${e.cause.code || e.cause.message})` : ''}`; }
+    await sleep(2000 * (i + 1));
   }
-  throw new Error('download failed');
+  throw new Error(`download failed, ${why}`);
 }
 const getText = async url => new TextDecoder().decode(await get(url));
 
@@ -119,7 +121,7 @@ async function listing(chainId) {
     /* The root shows today's folder, named by the Israeli date, which fills
        store by store through the day; ?date= opens another day's (the page's
        own date picker does that), and yesterday's has every store. */
-    const root = await getText(`${s.base}/`).catch(() => '');
+    const root = await getText(`${s.base}/`).catch(e => { console.log(`${s.base.split('//')[1]}: ${e.message}`); return ''; });
     const today = (root.match(/const path = ['"]\.?\/?(\d{8})/) || [])[1];
     console.log(`${s.base.split('//')[1]}: page of ${root.length} bytes, folder ${today || 'not found'}`);
     const days = today ? [today, new Date(Date.UTC(+today.slice(0, 4), +today.slice(4, 6) - 1, +today.slice(6) - 1)).toISOString().slice(0, 10).replace(/-/g, '')] : [];
