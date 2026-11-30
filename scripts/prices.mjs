@@ -45,11 +45,21 @@ const SOURCES = {
   '7290055700007': { kind: 'publishprice', base: 'https://prices.carrefour.co.il' }
 };
 
-async function get(url) {
-  if (url.startsWith('ftp://')) {
-    const { stdout } = await run('curl', ['-sS', '-m', '90', url], { encoding: 'buffer', maxBuffer: 512 << 20 });
-    return stdout;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/* The Cerberus FTP host sometimes times out from GitHub's runners; one
+   timeout must not end the build, so each FTP call is tried three times. */
+async function ftp(args, opts) {
+  let last;
+  for (let i = 0; i < 3; i++) {
+    try { return (await run('curl', ['-sS', ...args], opts)).stdout; }
+    catch (e) { last = e; await sleep(5000 * (i + 1)); }
   }
+  throw last;
+}
+
+async function get(url) {
+  if (url.startsWith('ftp://')) return ftp(['-m', '90', url], { encoding: 'buffer', maxBuffer: 512 << 20 });
   for (let i = 0; i < 2; i++) {
     try {
       const res = await fetch(url, { signal: AbortSignal.timeout(60000) });
@@ -65,7 +75,7 @@ const getText = async url => new TextDecoder().decode(await get(url));
 async function listing(chainId) {
   const s = SOURCES[chainId];
   if (s.kind === 'cerberus') {
-    const { stdout } = await run('curl', ['-sS', '-m', '120', '--list-only', `ftp://${s.user}:@${CERBERUS}/`], { maxBuffer: 64 << 20 });
+    const stdout = await ftp(['-m', '120', '--list-only', `ftp://${s.user}:@${CERBERUS}/`], { maxBuffer: 64 << 20 });
     return stdout.split(/\r?\n/).filter(Boolean).map(name => ({ name, url: `ftp://${s.user}:@${CERBERUS}/${name}` }));
   }
   if (s.kind === 'shufersal') {
@@ -111,6 +121,7 @@ async function listing(chainId) {
        own date picker does that), and yesterday's has every store. */
     const root = await getText(`${s.base}/`).catch(() => '');
     const today = (root.match(/const path = ['"]\.?\/?(\d{8})/) || [])[1];
+    console.log(`${s.base.split('//')[1]}: page of ${root.length} bytes, folder ${today || 'not found'}`);
     const days = today ? [today, new Date(Date.UTC(+today.slice(0, 4), +today.slice(4, 6) - 1, +today.slice(6) - 1)).toISOString().slice(0, 10).replace(/-/g, '')] : [];
     for (const q of ['', ...days.map(d => `?date=${d}`)]) {
       const html = q ? await getText(`${s.base}/${q}`).catch(() => '') : root;
@@ -287,9 +298,11 @@ async function build(dir, { only = [], skip = [] } = {}) {
       console.log(`${chain.key}: left to its own job${kept ? ', published prices kept' : ''}`);
       continue;
     }
-    const list = await listing(chain.id).catch(() => []);
+    const list = await listing(chain.id).catch(e => { console.log(`${chain.key}: listing failed: ${String(e.message || e).split('\n')[0]}`); return []; });
     const { storesUrl, prices, promos } = pickFiles(list);
-    const stores = storesUrl ? parseStoresFile(await readBytes(await get(storesUrl))).stores : [];
+    /* The stores file only names the branches; without it they keep
+       yesterday's names, so a failed download is not worth the build */
+    const stores = storesUrl ? await get(storesUrl).then(readBytes).then(b => parseStoresFile(b).stores).catch(e => { console.log(`${chain.key}: stores file failed: ${String(e.message || e).split('\n')[0]}`); return []; }) : [];
     const info = new Map(stores.map(s => [s.storeId, s]));
     /* A branch with no name today keeps yesterday's, so it is never only a number */
     const before = await getText(pricesUrl(chain.id)).then(JSON.parse).catch(() => null);
