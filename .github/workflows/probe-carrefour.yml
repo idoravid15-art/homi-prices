@@ -1,0 +1,33 @@
+# One-off: does prices.carrefour.co.il answer a GitHub runner at all?
+# Since late October the build lists no Carrefour files, and since December
+# the connection times out. This separates "the host is down for everyone"
+# from "it drops traffic from cloud addresses". Only public pages are fetched.
+name: Probe Carrefour
+on:
+  push:
+    branches: [ccr-e2655afd-tbdrkr]
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Where this runner is
+        run: curl -sS -m 15 https://ipinfo.io/json | grep -E '"(country|org|region)"' || true
+      - name: DNS
+        run: |
+          for h in prices.carrefour.co.il prices.ybitan.co.il www.carrefour.co.il; do
+            echo "== $h"; getent ahosts "$h" | awk '{print $1}' | sort -u || echo "no DNS"
+          done
+      - name: HTTPS, three tries each
+        run: |
+          for u in https://prices.carrefour.co.il/ https://prices.ybitan.co.il/ https://www.carrefour.co.il/ https://url.retail.publishedprices.co.il/login; do
+            for i in 1 2 3; do
+              curl -sS -o /tmp/body -m 45 --connect-timeout 30 -A 'Mozilla/5.0 (X11; Linux x86_64) Chrome/126' \
+                -w "$u try $i: HTTP %{http_code}, connect %{time_connect}s, total %{time_total}s, %{size_download} bytes, ip %{remote_ip}\n" "$u" || echo "$u try $i: failed"
+            done
+            grep -oE "const path = ['\"][^'\"]*['\"]" /tmp/body 2>/dev/null | head -1 || true
+          done
+      - name: Plain TCP 443 and 80
+        run: |
+          for p in 443 80; do
+            timeout 20 bash -c "</dev/tcp/prices.carrefour.co.il/$p" && echo "port $p open" || echo "port $p no answer"
+          done

@@ -33,7 +33,7 @@ on:
         type: boolean
         default: false
   push:
-    branches-ignore: [main, build]
+    branches-ignore: [main, build, ccr-e2655afd-tbdrkr]
 
 permissions:
   contents: write
