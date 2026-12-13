@@ -6,6 +6,7 @@
        --skip shufersal       leave a chain to its own job: what is published is kept
        --only shufersal       build that chain alone, into a copy of what is published
        --minutes 45 --listing 8   how long the downloads, and one chain's listing, may take
+       --was was              a clone of what is published (main), read for what is kept
 
    Runs in GitHub Actions (.github/workflows/prices.yml), not on a phone:
    the chains send no CORS header, the full files are megabytes per store,
@@ -24,10 +25,11 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   parsePriceFile, parsePromoFile, parseStoresFile, parseFileName, latestByStore, readBytes, isPlainOffer
 } from '../app/prices.js';
-import { CHAINS, BASKET, pricesUrl, catalogUrl } from '../app/basket.js';
+import { CHAINS, BASKET } from '../app/basket.js';
 
 const run = promisify(execFile);
 const CERBERUS = 'url.retail.publishedprices.co.il';
@@ -172,13 +174,6 @@ async function discover(outFile) {
     for (const f of list) { const k = parseFileName(f.name)?.kind || 'other'; (kinds[k] ||= []).push(f.name); }
     report[chain.key] = { listed: list.length, stores: prices.length,
       kinds: Object.fromEntries(Object.entries(kinds).map(([k, v]) => [k, [v.length, ...v.sort().slice(-3)]])) };
-    if (SOURCES[chain.id].kind === 'publishprice') {
-      /* whole pages: the file list sits in a script near the end */
-      const base = SOURCES[chain.id].base, root = await getText(base + '/').catch(() => '');
-      const today = (root.match(/const path = ['"]\.?\/?(\d{8})/) || [])[1] || '';
-      writeFileSync(outFile.replace(/[^/]+$/, `${chain.key}-root.head.html`), root);
-      if (today) writeFileSync(outFile.replace(/[^/]+$/, `${chain.key}-day.head.html`), await getText(`${base}/?date=${today}`).catch(() => ''));
-    }
     const sample = prices.slice(0, 3);
     for (const f of sample) {
       /* one file that will not come down is a gap in the list, not the end of it */
@@ -210,7 +205,7 @@ async function discover(outFile) {
 }
 
 /* A store's price for each basket line: its cheapest of the line's codes. */
-function pricesFor(file, chain) {
+export function pricesFor(file, chain) {
   const byCode = new Map(file.items.map(i => [i.code, i.price]));
   const out = {};
   for (const line of BASKET) {
@@ -248,6 +243,60 @@ let BUILD_MINUTES = 45;
    mornings together do. A branch that closed drops out after it. */
 const CARRY_DAYS = 3;
 
+/* A price this far from the middle of what the chain's other stores ask for
+   the same line is a wrong row in the chain's file (0.30 for 3.00), not a
+   bargain: it would send every family nearby to that store. It is left out,
+   once enough stores were read today to know the middle. */
+const OUTLIER = 3, OUTLIER_STORES = 5;
+
+/* What is published, from the clone given with --was: kept chains, branch
+   names, and branches carried over. Read from a folder, not fetched, so a
+   download that fails cannot quietly take a chain off the app. */
+let WAS = null;
+const published = name => {
+  if (!WAS) return null;
+  try { return readFileSync(join(WAS, name), 'utf8'); } catch { return null; }
+};
+const publishedJson = name => { try { return JSON.parse(published(name)); } catch { return null; } };
+
+/* The stores of one chain, from today's results and what was published:
+   names fall back to yesterday's, prices far off the chain's middle are left
+   out, and a branch not read today keeps its prices for CARRY_DAYS.
+   results: [{ id, p, promo } | { error } | null]; info: Map of id to
+   { name, address, city }; nowMs: the time now, in ms. */
+export function storesOf(results, info, before, nowMs) {
+  const ok = results.filter(r => r && !r.error);
+  const failed = results.filter(r => r && r.error).length;
+  const middle = {};
+  for (const line of BASKET) {
+    const ps = ok.map(r => r.p[line.id]).filter(p => p > 0);
+    if (ps.length >= OUTLIER_STORES) middle[line.id] = median(ps);
+  }
+  const stores = {};
+  let dropped = 0;
+  for (const r of ok) {
+    const p = {};
+    for (const [id, price] of Object.entries(r.p)) {
+      const m = middle[id];
+      if (m && (price < m / OUTLIER || price > m * OUTLIER)) { dropped++; continue; }
+      p[id] = price;
+    }
+    if (!Object.keys(p).length) continue;
+    const s = info.get(r.id) || {};
+    const was = before?.stores?.[r.id] || {};
+    stores[r.id] = { n: s.name || was.n || '', a: s.address || was.a || '', c: s.city || was.c || '', p };
+    if (r.promo && Object.keys(r.promo).length) stores[r.id].m = r.promo;
+  }
+  let carried = 0;
+  for (const [id, st] of Object.entries(before?.stores || {})) {
+    const at = st.d || before.built;
+    if (stores[id] || !at || nowMs - Date.parse(at) > CARRY_DAYS * 864e5) continue;
+    stores[id] = { ...st, d: at };
+    carried++;
+  }
+  return { stores, failed, carried, dropped };
+}
+
 /* The chain's whole shelf, for pricing a list item the basket does not
    know. One price per product, the middle of what the chain's stores ask,
    since a file per store would be hundreds of megabytes a day. A product
@@ -281,17 +330,17 @@ function shelfFile(chain, shelf, stores, built) {
 async function build(dir, { only = [], skip = [] } = {}) {
   const deadline = Date.now() + BUILD_MINUTES * 6e4;
   mkdirSync(dir, { recursive: true });
-  const now = new Date(Date.now() + 3 * 36e5).toISOString().slice(0, 19);   // Israel, near enough for a date
+  const now = new Date().toLocaleString('sv', { timeZone: 'Asia/Jerusalem' }).replace(' ', 'T');   // Israel's own clock
   /* --only builds into a copy of what is published, so the other chains'
      entries stay as they are */
-  const was = only.length ? (() => { try { return JSON.parse(readFileSync(join(dir, 'index.json'), 'utf8')); } catch { return null; } })() : null;
+  const was = only.length ? publishedJson('index.json') : null;
   const index = { built: new Date().toISOString(), chains: (was?.chains || []).filter(c => !only.includes(c.key)) };
   for (const chain of CHAINS) {
     if (only.length && !only.includes(chain.key)) continue;
     if (skip.includes(chain.key)) {
       /* its own job builds it later; until then what is published stays */
-      const kept = await getText(pricesUrl(chain.id)).then(JSON.parse).catch(() => null);
-      const cat = await getText(catalogUrl(chain.id)).catch(() => null);
+      const kept = publishedJson(`${chain.key}.json`);
+      const cat = published(`catalog-${chain.key}.json`);
       if (cat) writeFileSync(join(dir, `catalog-${chain.key}.json`), cat);
       if (kept && kept.chain === chain.id && kept.stores) {
         writeFileSync(join(dir, `${chain.key}.json`), JSON.stringify(kept));
@@ -307,7 +356,7 @@ async function build(dir, { only = [], skip = [] } = {}) {
     const stores = storesUrl ? await get(storesUrl).then(readBytes).then(b => parseStoresFile(b).stores).catch(e => { console.log(`${chain.key}: stores file failed: ${String(e.message || e).split('\n')[0]}`); return []; }) : [];
     const info = new Map(stores.map(s => [s.storeId, s]));
     /* A branch with no name today keeps yesterday's, so it is never only a number */
-    const before = await getText(pricesUrl(chain.id)).then(JSON.parse).catch(() => null);
+    const before = publishedJson(`${chain.key}.json`);
     const data = { v: 1, chain: chain.id, name: chain.name, built: index.built, stores: {} };
     const shelf = new Map();
     let read = 0;
@@ -324,25 +373,11 @@ async function build(dir, { only = [], skip = [] } = {}) {
       }
       return { id: f.storeId, p, promo };
     });
-    let failed = 0;
-    for (const r of results) {
-      if (!r) continue;
-      if (r.error) { failed++; continue; }
-      const s = info.get(r.id) || {};
-      const was = before?.stores?.[r.id] || {};
-      data.stores[r.id] = { n: s.name || was.n || '', a: s.address || was.a || '', c: s.city || was.c || '', p: r.p };
-      if (Object.keys(r.promo).length) data.stores[r.id].m = r.promo;
-    }
-    let carried = 0;
-    for (const [id, st] of Object.entries(before?.stores || {})) {
-      const at = st.d || before.built;
-      if (data.stores[id] || !at || Date.now() - Date.parse(at) > CARRY_DAYS * 864e5) continue;
-      data.stores[id] = { ...st, d: at };
-      carried++;
-    }
+    const { stores: priced, failed, carried, dropped } = storesOf(results, info, before, Date.now());
+    data.stores = priced;
     const count = Object.keys(data.stores).length;
-    console.log(`${chain.key}: listed ${list.length}, price files ${prices.length}, stores priced ${count - carried}, failed ${failed}, kept from before ${carried}`);
-    const cat = read ? shelfFile(chain, shelf, read, index.built) : await getText(catalogUrl(chain.id)).then(JSON.parse).catch(() => null);
+    console.log(`${chain.key}: listed ${list.length}, price files ${prices.length}, stores priced ${count - carried}, failed ${failed}, kept from before ${carried}, prices left out as far off ${dropped}`);
+    const cat = read ? shelfFile(chain, shelf, read, index.built) : publishedJson(`catalog-${chain.key}.json`);
     if (cat && cat.items?.length) {
       writeFileSync(join(dir, `catalog-${chain.key}.json`), JSON.stringify(cat));
       console.log(`${chain.key}: catalog of ${cat.items.length} products${read ? '' : ', kept from before'}`);
@@ -353,7 +388,7 @@ async function build(dir, { only = [], skip = [] } = {}) {
     } else {
       /* Nothing from this chain today: keep what is published, with its own
          date, rather than take the chain away from families who picked it. */
-      const kept = await getText(pricesUrl(chain.id)).then(JSON.parse).catch(() => null);
+      const kept = before;
       if (kept && kept.chain === chain.id && kept.stores) {
         writeFileSync(join(dir, `${chain.key}.json`), JSON.stringify(kept));
         index.chains.push({ id: chain.id, key: chain.key, stores: Object.keys(kept.stores).length, kept: kept.built });
@@ -364,11 +399,15 @@ async function build(dir, { only = [], skip = [] } = {}) {
   writeFileSync(join(dir, 'index.json'), JSON.stringify(index));
 }
 
-const [mode, arg, ...rest] = process.argv.slice(2);
-const flag = name => { const i = rest.indexOf('--' + name); return i < 0 ? null : rest[i + 1]; };
-const keys = name => (flag(name) || '').split(',').filter(Boolean);
-if (flag('minutes')) BUILD_MINUTES = Number(flag('minutes'));
-if (flag('listing')) LISTING_MINUTES = Number(flag('listing'));
-if (mode === 'discover') await discover(arg || 'discover.json');
-else if (mode === 'build') await build(arg || 'out', { only: keys('only'), skip: keys('skip') });
-else { console.error('usage: prices.mjs discover [out.json] | build <dir>'); process.exit(2); }
+/* Run as a script, not when a test imports it */
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const [mode, arg, ...rest] = process.argv.slice(2);
+  const flag = name => { const i = rest.indexOf('--' + name); return i < 0 ? null : rest[i + 1]; };
+  const keys = name => (flag(name) || '').split(',').filter(Boolean);
+  if (flag('minutes')) BUILD_MINUTES = Number(flag('minutes'));
+  if (flag('listing')) LISTING_MINUTES = Number(flag('listing'));
+  WAS = flag('was');
+  if (mode === 'discover') await discover(arg || 'discover.json');
+  else if (mode === 'build') await build(arg || 'out', { only: keys('only'), skip: keys('skip') });
+  else { console.error('usage: prices.mjs discover [out.json] | build <dir> [--was <dir>]'); process.exit(2); }
+}
