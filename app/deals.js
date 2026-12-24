@@ -101,7 +101,8 @@ export function costWith(n, price, deals, weighted) {
       const kilo = d.x !== undefined ? d.x * price : d.q > 0 ? d.t / d.q : d.t;
       cost = under * kilo + (n - under) * price;
     } else {
-      const times = Math.min(Math.floor(n / d.q + 1e-9), d.l || Infinity);
+      /* a price for one holds for part of one too: "700 גרם" of a kilo pack */
+      const times = Math.min(d.q === 1 ? n : Math.floor(n / d.q + 1e-9), d.l || Infinity);
       if (!times) continue;
       cost = times * (d.x !== undefined ? d.x * price : d.t) + (n - times * d.q) * price;
     }
@@ -116,6 +117,10 @@ export function dealAhead(n, price, deals, weighted) {
   const more = (deals || []).filter(d => !d.c && !weighted && d.q > n && dealFits(d, price));
   return more.sort((a, b) => a.q - b.q)[0] || null;
 }
+
+/* An offer in words. Yohananof's are only a product's name ("פסטה אסם"), so
+   the numbers are said after it. */
+export const dealWords = d => (/\d\s*ב\s*-?\s*\d|ב\s*-?\s*\d|\d\.\d|[+%]/.test(d.d) || !(d.t > 0) ? d.d : `${d.d}: ${d.q > 1 ? d.q + ' ב־' : ''}${d.t}`);
 
 /* Still on: a file kept from yesterday carries offers that ended there. */
 export const dealOn = (d, day) => !d.e || d.e >= day;

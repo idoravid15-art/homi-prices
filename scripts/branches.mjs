@@ -11,7 +11,8 @@
        has  one bit per product of the catalog of the same `built`, in its
             order: whether the branch sells it at all (base64)
        m    the keys of the offers running there
-     deals-<chain>.json        { v, chain, built, deals }
+       d    { key: offer }, those of them that only few branches run
+     deals-<chain>.json        { v, chain, built, deals }, the ones many run
        deals { key: { d, e, q, t|x, l, c, i: [codes] } }  (app/deals.js)
      codes/<two digits>.json   { v, built, codes }
        codes { barcode: [name, { chain key: usual price }] }, for a scan
@@ -47,6 +48,23 @@ export function collectDeals(all, promos, items, now) {
   return [...keys];
 }
 
+/* Shufersal's branches ran 14,140 different offers in one morning, and every
+   phone would have downloaded them all for the eight hundred of its branch.
+   So the chain's file has the offers that a tenth of the branches run, and
+   the others are written in the branches that do. `lists` is each branch's
+   keys; returns { shared, own(keys) }. */
+export const SHARED = 0.1;
+const plainDeal = d => ({ ...d, i: [...d.i] });
+export function splitDeals(all, lists) {
+  const runs = new Map();
+  for (const keys of lists) for (const k of keys) runs.set(k, (runs.get(k) || 0) + 1);
+  const many = k => runs.get(k) >= Math.max(2, lists.length * SHARED);
+  return {
+    shared: Object.fromEntries([...all].filter(([k]) => many(k)).map(([k, d]) => [k, plainDeal(d)])),
+    own: keys => Object.fromEntries(keys.filter(k => !many(k) && all.has(k)).map(k => [k, plainDeal(all.get(k))]))
+  };
+}
+
 /* Which of the catalog's products a branch sells, a bit each. */
 export function bitsOf(rows, sells) {
   const bits = Buffer.alloc(Math.ceil(rows.length / 8));
@@ -57,7 +75,7 @@ export function bitsOf(rows, sells) {
 /* One branch's file. `prices` is Map of code to price; `rows` the chain's
    catalog items. A price three times off the usual is a wrong row in the
    chain's file, as in storesOf (prices.mjs), and is left at the usual. */
-export function branchFile({ chain, store, built, prices, rows, deals, far = 3, judged = true }) {
+export function branchFile({ chain, store, built, prices, rows, deals, own = {}, far = 3, judged = true }) {
   const p = {};
   for (const [code, , usual] of rows) {
     const at = prices.get(code);
@@ -65,7 +83,7 @@ export function branchFile({ chain, store, built, prices, rows, deals, far = 3, 
     if (judged && (at > usual * far || at < usual / far)) continue;
     p[code] = at;
   }
-  return { v: 1, chain, store, built, p, has: bitsOf(rows, c => prices.has(c)), m: deals };
+  return { v: 1, chain, store, built, p, has: bitsOf(rows, c => prices.has(c)), m: deals, d: own };
 }
 
 /* Every barcode the chains sell, by its last two digits. `catalogs` is

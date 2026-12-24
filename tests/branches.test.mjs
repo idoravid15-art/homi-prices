@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { storesOf } from '../scripts/prices.mjs';
-import { collectDeals, branchFile, codeShards, stampTime, isDone, doneToday } from '../scripts/branches.mjs';
+import { collectDeals, splitDeals, branchFile, codeShards, stampTime, isDone, doneToday } from '../scripts/branches.mjs';
 import { stuckChains, issueBody } from '../scripts/alert.mjs';
 import { CHAINS } from '../app/basket.js';
 import { unitPriceOf, offerRuns, isPlainOffer } from '../app/prices.js';
@@ -37,6 +37,15 @@ test('the same offer in two branches is one row, ended ones are none', () => {
   assert.equal(all.size, 1);
   assert.deepEqual(a, b);
   assert.deepEqual([...all.get(a[0]).i], ['1']);
+});
+
+test('offers of few branches are written in them, the rest once for the chain', () => {
+  const deal = n => ({ d: n, i: new Set(['1']) });
+  const all = new Map([['many', deal('a')], ['few', deal('b')]]);
+  const lists = Array.from({ length: 30 }, (_, i) => (i < 2 ? ['many', 'few'] : ['many']));
+  const { shared, own } = splitDeals(all, lists);
+  assert.deepEqual(shared, { many: { d: 'a', i: ['1'] } });
+  assert.deepEqual(own(['many', 'few']), { few: { d: 'b', i: ['1'] } });
 });
 
 test('offers read from the fields when the words agree', () => {

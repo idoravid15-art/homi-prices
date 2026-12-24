@@ -31,7 +31,7 @@ import {
   parsePriceFile, parsePromoFile, parseStoresFile, parseFileName, latestByStore, readBytes, isPlainOffer, unitPriceOf
 } from '../app/prices.js';
 import { CHAINS, BASKET, codesOf } from '../app/basket.js';
-import { collectDeals, branchFile, codeShards, stampTime, isDone, doneToday } from './branches.mjs';
+import { collectDeals, splitDeals, branchFile, codeShards, stampTime, isDone, doneToday } from './branches.mjs';
 
 const run = promisify(execFile);
 const CERBERUS = 'url.retail.publishedprices.co.il';
@@ -426,27 +426,28 @@ async function build(dir, { only = [], skip = [], all = false } = {}) {
     const home = join(dir, 'stores', chain.key);
     rmSync(home, { recursive: true, force: true });
     mkdirSync(home, { recursive: true });
-    for (const r of results) {
-      if (!r || r.error || !priced[r.id]) continue;
+    const here = results.filter(r => r && !r.error && priced[r.id]);
+    const { shared, own } = splitDeals(deals, here.map(r => r.offers));
+    for (const r of here) {
       writeFileSync(join(home, `${r.id}.json`), JSON.stringify(branchFile({
-        chain: chain.id, store: r.id, built: index.built, prices: r.codes, rows: cat.items, deals: r.offers, judged: read >= OUTLIER_STORES })));
+        chain: chain.id, store: r.id, built: index.built, prices: r.codes, rows: cat.items, deals: r.offers, own: own(r.offers), judged: read >= OUTLIER_STORES })));
     }
-    /* a carried branch still names offers of the build it is from */
+    /* a carried branch names offers of the build it is from: they go with it */
     const old = carried ? publishedJson(`deals-${chain.key}.json`)?.deals || {} : {};
     for (const [id, st] of Object.entries(priced)) {
       if (!st.b) continue;
       const file = publishedJson(`stores/${chain.key}/${id}.json`);
       if (!file) continue;
-      writeFileSync(join(home, `${id}.json`), JSON.stringify(file));
-      for (const k of file.m || []) if (!deals.has(k) && old[k]) deals.set(k, old[k]);
+      const d = { ...file.d };
+      for (const k of file.m || []) if (!d[k] && !shared[k] && old[k]) d[k] = old[k];
+      writeFileSync(join(home, `${id}.json`), JSON.stringify({ ...file, d }));
     }
     writeFileSync(join(dir, `deals-${chain.key}.json`), JSON.stringify({
-      v: 1, chain: chain.id, built: index.built,
-      deals: Object.fromEntries([...deals].map(([k, d]) => [k, { ...d, i: [...d.i] }])) }));
+      v: 1, chain: chain.id, built: index.built, deals: shared }));
     writeFileSync(join(dir, `${chain.key}.json`), JSON.stringify(data));
     const done = isDone({ stamps: results.filter(r => r && !r.error).map(r => r.stamp), stores: prices.length, failed, carried }, Date.now());
     index.chains.push({ id: chain.id, key: chain.key, stores: count, at: index.built, ...(done ? { done: true } : {}) });
-    console.log(`${chain.key}: listed ${list.length}, price files ${prices.length}, stores priced ${count - carried}, failed ${failed}, kept from before ${carried}, prices left out as far off ${dropped}, catalog of ${cat.items.length} products, ${deals.size} offers in numbers${done ? ', done for today' : ''}`);
+    console.log(`${chain.key}: listed ${list.length}, price files ${prices.length}, stores priced ${count - carried}, failed ${failed}, kept from before ${carried}, prices left out as far off ${dropped}, catalog of ${cat.items.length} products, ${deals.size} offers in numbers (${Object.keys(shared).length} in many branches)${done ? ', done for today' : ''}`);
   }
   writeCodes(dir, index.built);
   writeFileSync(join(dir, 'index.json'), JSON.stringify(index));
