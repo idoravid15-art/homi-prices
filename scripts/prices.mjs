@@ -2,7 +2,8 @@
 /* The chains' price files, fetched and boiled down to the basket.
 
      node scripts/prices.mjs discover [out.json]   candidates for each basket line
-     node scripts/prices.mjs build <dir>           one small JSON per chain
+     node scripts/prices.mjs build <dir>           small JSON files per chain and per branch
+       --all 1                read also the chains a run already finished today
        --skip shufersal       leave a chain to its own job: what is published is kept
        --only shufersal       build that chain alone, into a copy of what is published
        --minutes 45 --listing 8   how long the downloads, and one chain's listing, may take
@@ -23,13 +24,14 @@
    Logs show file and store counts only. */
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
-  parsePriceFile, parsePromoFile, parseStoresFile, parseFileName, latestByStore, readBytes, isPlainOffer
+  parsePriceFile, parsePromoFile, parseStoresFile, parseFileName, latestByStore, readBytes, isPlainOffer, unitPriceOf
 } from '../app/prices.js';
-import { CHAINS, BASKET } from '../app/basket.js';
+import { CHAINS, BASKET, codesOf } from '../app/basket.js';
+import { collectDeals, branchFile, codeShards, stampTime, isDone, doneToday } from './branches.mjs';
 
 const run = promisify(execFile);
 const CERBERUS = 'url.retail.publishedprices.co.il';
@@ -209,9 +211,8 @@ export function pricesFor(file, chain) {
   const byCode = new Map(file.items.map(i => [i.code, i.price]));
   const out = {};
   for (const line of BASKET) {
-    const codes = [...(line.codes || []), ...((line.local || {})[chain.id] || [])];
     let best = null;
-    for (const c of codes) { const p = byCode.get(c); if (p && (best === null || p < best)) best = p; }
+    for (const c of codesOf(line, chain.id)) { const p = byCode.get(c); if (p && (best === null || p < best)) best = p; }
     if (best !== null) out[line.id] = best;
   }
   return out;
@@ -222,7 +223,7 @@ export function pricesFor(file, chain) {
 function promosFor(file, chain, now) {
   const out = {};
   const lineOfCode = new Map();
-  for (const line of BASKET) for (const c of [...(line.codes || []), ...((line.local || {})[chain.id] || [])]) lineOfCode.set(c, line.id);
+  for (const line of BASKET) for (const c of codesOf(line, chain.id)) lineOfCode.set(c, line.id);
   for (const p of file.promos) {
     if (!isPlainOffer(p, now)) continue;
     for (const it of p.items) {
@@ -262,8 +263,12 @@ const publishedJson = name => { try { return JSON.parse(published(name)); } catc
 /* The stores of one chain, from today's results and what was published:
    names fall back to yesterday's, prices far off the chain's middle are left
    out, and a branch not read today keeps its prices for CARRY_DAYS.
-   results: [{ id, p, promo } | { error } | null]; info: Map of id to
-   { name, address, city }; nowMs: the time now, in ms. */
+   results: [{ id, p, promo, stamp } | { error } | null]; info: Map of id to
+   { name, address, city }; nowMs: the time now, in ms.
+   A branch's `d` is the day its prices stand on, where that is not today: the
+   time on the chain's own file when it is an old one, or the last run that
+   read it. `b` is the build its stores/ file is from, where not this one. */
+const OLD_FILE_MS = 20 * 36e5;
 export function storesOf(results, info, before, nowMs) {
   const ok = results.filter(r => r && !r.error);
   const failed = results.filter(r => r && r.error).length;
@@ -286,12 +291,14 @@ export function storesOf(results, info, before, nowMs) {
     const was = before?.stores?.[r.id] || {};
     stores[r.id] = { n: s.name || was.n || '', a: s.address || was.a || '', c: s.city || was.c || '', p };
     if (r.promo && Object.keys(r.promo).length) stores[r.id].m = r.promo;
+    const filed = stampTime(r.stamp);
+    if (filed && nowMs - filed > OLD_FILE_MS) stores[r.id].d = new Date(filed).toISOString();
   }
   let carried = 0;
   for (const [id, st] of Object.entries(before?.stores || {})) {
     const at = st.d || before.built;
     if (stores[id] || !at || nowMs - Date.parse(at) > CARRY_DAYS * 864e5) continue;
-    stores[id] = { ...st, d: at };
+    stores[id] = { ...st, d: at, b: st.b || before.built };
     carried++;
   }
   return { stores, failed, carried, dropped };
@@ -304,15 +311,19 @@ export function storesOf(results, info, before, nowMs) {
    own, not the chain's. Rows are arrays to keep the file small:
    [code, name, price, price per unit or 0, unit, share of stores, weighed]. */
 function addToShelf(shelf, file) {
+  const codes = new Map();
   for (const it of file.items) {
     let x = shelf.get(it.code);
     /* Copies, not slices: a string cut from the file keeps the whole file
        alive, and a store's file is tens of megabytes. Keeping slices of every
        store's file once ran the build out of memory. */
-    if (!x) shelf.set(own(it.code), x = { n: own(it.name), w: it.weighted ? 1 : 0, u: own(it.unit), ps: [], ups: [] });
+    if (!x) { const c = own(it.code); shelf.set(c, x = { c, n: own(it.name), w: it.weighted ? 1 : 0, u: own(it.unit), ps: [], ups: [] }); }
     x.ps.push(it.price);
-    if (it.unitPrice) x.ups.push(it.unitPrice);
+    const up = unitPriceOf(it);
+    if (up) x.ups.push(up);
+    codes.set(x.c, it.price);
   }
+  return codes;       // the shelf's own strings, so the file can be let go
 }
 const own = str => (' ' + (str || '')).slice(1);
 const mid = xs => { const s = xs.sort((a, b) => a - b); return s.length ? s[Math.floor(s.length / 2)] : 0; };
@@ -327,28 +338,52 @@ function shelfFile(chain, shelf, stores, built) {
   return { v: 1, chain: chain.id, built, stores, items };
 }
 
-async function build(dir, { only = [], skip = [] } = {}) {
+/* Everything published for one chain, as it is, into the new build. */
+function keepChain(dir, chain) {
+  const kept = publishedJson(`${chain.key}.json`);
+  if (!kept || kept.chain !== chain.id || !kept.stores) return null;
+  for (const name of [`${chain.key}.json`, `catalog-${chain.key}.json`, `deals-${chain.key}.json`, `stores/${chain.key}`]) {
+    if (!WAS || !existsSync(join(WAS, name))) continue;
+    rmSync(join(dir, name), { recursive: true, force: true });
+    cpSync(join(WAS, name), join(dir, name), { recursive: true });
+  }
+  return { id: chain.id, key: chain.key, stores: Object.keys(kept.stores).length, at: kept.built };
+}
+
+/* The barcodes of every chain, for a scan: from the catalogs as they stand in
+   the build. A chain that stopped publishing is left out after a week. */
+const SCAN_DAYS = 7;
+function writeCodes(dir, built) {
+  const catalogs = [];
+  for (const { key } of CHAINS) {
+    let cat = null;
+    try { cat = JSON.parse(readFileSync(join(dir, `catalog-${key}.json`), 'utf8')); } catch {}
+    if (cat?.items?.length && Date.parse(built) - Date.parse(cat.built) < SCAN_DAYS * 864e5) catalogs.push({ key, items: cat.items });
+  }
+  if (!catalogs.length) return;
+  rmSync(join(dir, 'codes'), { recursive: true, force: true });
+  mkdirSync(join(dir, 'codes'), { recursive: true });
+  for (const [s, codes] of codeShards(catalogs)) writeFileSync(join(dir, 'codes', `${s}.json`), JSON.stringify({ v: 1, built, codes }));
+}
+
+async function build(dir, { only = [], skip = [], all = false } = {}) {
   const deadline = Date.now() + BUILD_MINUTES * 6e4;
   mkdirSync(dir, { recursive: true });
   const now = new Date().toLocaleString('sv', { timeZone: 'Asia/Jerusalem' }).replace(' ', 'T');   // Israel's own clock
   /* --only builds into a copy of what is published, so the other chains'
      entries stay as they are */
-  const was = only.length ? publishedJson('index.json') : null;
-  const index = { built: new Date().toISOString(), chains: (was?.chains || []).filter(c => !only.includes(c.key)) };
+  const was = publishedJson('index.json');
+  const index = { built: new Date().toISOString(), chains: only.length ? (was?.chains || []).filter(c => !only.includes(c.key)) : [] };
   for (const chain of CHAINS) {
     if (only.length && !only.includes(chain.key)) continue;
-    if (skip.includes(chain.key)) {
-      /* its own job builds it later; until then what is published stays */
-      const kept = publishedJson(`${chain.key}.json`);
-      const cat = published(`catalog-${chain.key}.json`);
-      if (cat) writeFileSync(join(dir, `catalog-${chain.key}.json`), cat);
-      if (kept && kept.chain === chain.id && kept.stores) {
-        writeFileSync(join(dir, `${chain.key}.json`), JSON.stringify(kept));
-        index.chains.push({ id: chain.id, key: chain.key, stores: Object.keys(kept.stores).length, kept: kept.built });
-      }
-      console.log(`${chain.key}: left to its own job${kept ? ', published prices kept' : ''}`);
-      continue;
-    }
+    const entry = (was?.chains || []).find(c => c.key === chain.key);
+    const keep = why => {
+      const kept = keepChain(dir, chain);
+      if (kept) index.chains.push({ ...kept, ...(entry?.done ? { done: true } : { kept: kept.at }) });
+      console.log(`${chain.key}: ${why}${kept ? `, published prices of ${kept.at} kept` : ''}`);
+    };
+    if (skip.includes(chain.key)) { keep('left to its own job'); continue; }
+    if (!all && doneToday(entry, Date.now())) { keep('read in full earlier today'); continue; }
     const list = await listing(chain.id).catch(e => { console.log(`${chain.key}: listing failed: ${String(e.message || e).split('\n')[0]}`); return []; });
     const { storesUrl, prices, promos } = pickFiles(list);
     /* The stores file only names the branches; without it they keep
@@ -358,44 +393,62 @@ async function build(dir, { only = [], skip = [] } = {}) {
     /* A branch with no name today keeps yesterday's, so it is never only a number */
     const before = publishedJson(`${chain.key}.json`);
     const data = { v: 1, chain: chain.id, name: chain.name, built: index.built, stores: {} };
-    const shelf = new Map();
+    const shelf = new Map(), deals = new Map();
     let read = 0;
     const results = await pool(prices, 8, async f => {
       if (Date.now() > deadline) return { error: 'late' };
       const file = parsePriceFile(await readBytes(await get(f.url)));
-      addToShelf(shelf, file);
+      const codes = addToShelf(shelf, file);
       read++;
       const p = pricesFor(file, chain);
       if (!Object.keys(p).length) return null;
-      let promo = {};
+      let promo = {}, offers = [];
       if (promos.get(f.storeId)) {
-        promo = await get(promos.get(f.storeId)).then(readBytes).then(t => promosFor(parsePromoFile(t), chain, now)).catch(() => ({}));
+        const text = await get(promos.get(f.storeId)).then(readBytes).catch(() => null);
+        if (text) {
+          const pf = parsePromoFile(text);
+          promo = promosFor(pf, chain, now);
+          offers = collectDeals(deals, pf.promos, new Map(file.items.map(i => [i.code, i])), now);
+        }
       }
-      return { id: f.storeId, p, promo };
+      return { id: f.storeId, p, promo, stamp: f.stamp, codes, offers };
     });
+    /* Nothing at all from this chain today: what is published stays as it is,
+       with its own date, rather than take the chain away from families who
+       picked it, and rather than put today's date on old prices. */
+    if (!results.some(r => r && !r.error)) { keep(`listed ${list.length}, nothing read`); continue; }
     const { stores: priced, failed, carried, dropped } = storesOf(results, info, before, Date.now());
     data.stores = priced;
     const count = Object.keys(data.stores).length;
-    console.log(`${chain.key}: listed ${list.length}, price files ${prices.length}, stores priced ${count - carried}, failed ${failed}, kept from before ${carried}, prices left out as far off ${dropped}`);
-    const cat = read ? shelfFile(chain, shelf, read, index.built) : publishedJson(`catalog-${chain.key}.json`);
-    if (cat && cat.items?.length) {
-      writeFileSync(join(dir, `catalog-${chain.key}.json`), JSON.stringify(cat));
-      console.log(`${chain.key}: catalog of ${cat.items.length} products${read ? '' : ', kept from before'}`);
+    const cat = shelfFile(chain, shelf, read, index.built);
+    writeFileSync(join(dir, `catalog-${chain.key}.json`), JSON.stringify(cat));
+    /* the branches: read today, or carried with the file they had */
+    const home = join(dir, 'stores', chain.key);
+    rmSync(home, { recursive: true, force: true });
+    mkdirSync(home, { recursive: true });
+    for (const r of results) {
+      if (!r || r.error || !priced[r.id]) continue;
+      writeFileSync(join(home, `${r.id}.json`), JSON.stringify(branchFile({
+        chain: chain.id, store: r.id, built: index.built, prices: r.codes, rows: cat.items, deals: r.offers, judged: read >= OUTLIER_STORES })));
     }
-    if (count) {
-      writeFileSync(join(dir, `${chain.key}.json`), JSON.stringify(data));
-      index.chains.push({ id: chain.id, key: chain.key, stores: count });
-    } else {
-      /* Nothing from this chain today: keep what is published, with its own
-         date, rather than take the chain away from families who picked it. */
-      const kept = before;
-      if (kept && kept.chain === chain.id && kept.stores) {
-        writeFileSync(join(dir, `${chain.key}.json`), JSON.stringify(kept));
-        index.chains.push({ id: chain.id, key: chain.key, stores: Object.keys(kept.stores).length, kept: kept.built });
-        console.log(`${chain.key}: kept the last published prices, from ${kept.built}`);
-      }
+    /* a carried branch still names offers of the build it is from */
+    const old = carried ? publishedJson(`deals-${chain.key}.json`)?.deals || {} : {};
+    for (const [id, st] of Object.entries(priced)) {
+      if (!st.b) continue;
+      const file = publishedJson(`stores/${chain.key}/${id}.json`);
+      if (!file) continue;
+      writeFileSync(join(home, `${id}.json`), JSON.stringify(file));
+      for (const k of file.m || []) if (!deals.has(k) && old[k]) deals.set(k, old[k]);
     }
+    writeFileSync(join(dir, `deals-${chain.key}.json`), JSON.stringify({
+      v: 1, chain: chain.id, built: index.built,
+      deals: Object.fromEntries([...deals].map(([k, d]) => [k, { ...d, i: [...d.i] }])) }));
+    writeFileSync(join(dir, `${chain.key}.json`), JSON.stringify(data));
+    const done = isDone({ stamps: results.filter(r => r && !r.error).map(r => r.stamp), stores: prices.length, failed, carried }, Date.now());
+    index.chains.push({ id: chain.id, key: chain.key, stores: count, at: index.built, ...(done ? { done: true } : {}) });
+    console.log(`${chain.key}: listed ${list.length}, price files ${prices.length}, stores priced ${count - carried}, failed ${failed}, kept from before ${carried}, prices left out as far off ${dropped}, catalog of ${cat.items.length} products, ${deals.size} offers in numbers${done ? ', done for today' : ''}`);
   }
+  writeCodes(dir, index.built);
   writeFileSync(join(dir, 'index.json'), JSON.stringify(index));
 }
 
@@ -408,6 +461,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (flag('listing')) LISTING_MINUTES = Number(flag('listing'));
   WAS = flag('was');
   if (mode === 'discover') await discover(arg || 'discover.json');
-  else if (mode === 'build') await build(arg || 'out', { only: keys('only'), skip: keys('skip') });
+  else if (mode === 'build') await build(arg || 'out', { only: keys('only'), skip: keys('skip'), all: !!flag('all') });
   else { console.error('usage: prices.mjs discover [out.json] | build <dir> [--was <dir>]'); process.exit(2); }
 }
