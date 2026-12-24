@@ -69,6 +69,8 @@ until can_push; do
   echo "   מסמנים Allow write access, ולוחצים Add key. ואז חוזרים לכאן."
   echo; cat "$DIR/key.pub"; echo
   open "https://github.com/$REPO/settings/keys/new" || true
+  # run by a program and not from a window: nobody to press Enter
+  ( : < /dev/tty ) 2>/dev/null || stop "ממתין למפתח. אחרי Add key בדף שנפתח, להריץ שוב את אותה פקודה, והיא תמשיך מכאן"
   printf "   הוספתם? Enter לבדיקה, Ctrl+C ליציאה: "
   read -r _ < /dev/tty
 done
