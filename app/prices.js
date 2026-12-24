@@ -192,7 +192,8 @@ export function parseStoresFile(text) {
 
 /* The full promotions file of one store.
    Returns { chainId, storeId, promos }, each promo
-   { id, desc, start, end, club, items: [{ code, minQty, total }] }.
+   { id, desc, start, end, club, coupon, limit, minBuy, groups, hours,
+     items: [{ code, minQty, total, maxQty, rate }] }.
    A promotion is a rule ("2 for 100", "1.9 kg for 61.75"), not a price, so
    it is kept as the chain states it: `total` is what minQty of the item
    costs under it. `club` is true when only a club's members get it; the
@@ -221,8 +222,9 @@ export function parsePromoFile(text) {
       const g = leaves(im[1]);
       const code = clean(pick(g, ['itemcode']) ?? '');
       if (!code) continue;
-      const minQty = num(pick(g, ['minqty']));
-      items.push({ code, minQty: minQty > 0 ? minQty : null, total: num(pick(g, ['discountedprice'])) });
+      const minQty = num(pick(g, ['minqty'])), maxQty = num(pick(g, ['maxqty']));
+      items.push({ code, minQty: minQty > 0 ? minQty : null, total: num(pick(g, ['discountedprice'])),
+                   maxQty: maxQty > 0 ? maxQty : null, rate: num(pick(g, ['discountrate'])) });
     }
     const club = String(pick(f, ['clubid', 'clubids']) ?? '').match(/\d+/);
     out.promos.push({
@@ -231,25 +233,51 @@ export function parsePromoFile(text) {
       start: normDate(pick(f, ['promotionstartdatetime', 'promotionstartdate'])),
       end: normDate(pick(f, ['promotionenddatetime', 'promotionenddate'])),
       club: !!club && Number(club[0]) !== 0,
+      /* what an offer may hang on besides the product itself (app/deals.js) */
+      coupon: num(pick(f, ['additionaliscoupon'])) === 1,
+      limit: num(pick(f, ['redemptionlimit'])) || 0,
+      minBuy: Math.max(0, ...[...body.matchAll(/<MinPurchaseAmount(?:\s[^>]*)?>([^<]*)</gi)].map(x => num(x[1]) || 0)),
+      groups: (body.match(/<Group(?:\s[^>]*)?>/gi) || []).length,
+      hours: !!(clean(pick(f, ['promotionstarthour']) ?? '') || clean(pick(f, ['promotionendhour']) ?? '')
+        || (clean(pick(f, ['promotiondays']) ?? '') && new Set(String(pick(f, ['promotiondays'])).match(/[1-7]/g)).size < 7)),
       items
     });
   }
   return out;
 }
 
-/* Whether a promotion is one a shopper gets by buying: open to everyone,
-   running now, and not a coupon, a card's deal or a gift. The chains list
-   all of those as promotions ("ע. סיבוס קופון 50ש"ח מתנה" runs to 2031),
-   and a family cannot act on them at the shelf. `now` is
-   "YYYY-MM-DDTHH:MM:SS"; a promotion still running in a year is a standing
-   arrangement, not an offer. */
-const NOT_AN_OFFER = /קופון|סיבוס|מתנה|כרטיס|אשראי|מועדון|תו |שובר|חבר/;
-export function isPlainOffer(p, now) {
-  if (!p || p.club || !p.desc || NOT_AN_OFFER.test(p.desc)) return false;
+/* Whether a promotion is one a shopper gets by buying: running now, and not a
+   coupon, a card's deal or a gift. The chains list all of those as promotions
+   ("ע. סיבוס קופון 50ש"ח מתנה" runs to 2031), and a family cannot act on them
+   at the shelf. "1+1 מתנה" is no gift but the offer itself. `now` is
+   "YYYY-MM-DDTHH:MM:SS". Some offers run for years ("2 ב־20" at Osher Ad, to
+   2050), and the till gives them all the same. */
+const NOT_AN_OFFER = /קופון|סיבוס|מתנה|כרטיס|אשראי|(?:^|\s)תו |שובר|חבר|ספח|פיצוי|הטבת|עובדי|קיזוז/;
+export const plainWords = desc => String(desc || '').replace(/(\d\s*\+\s*\d)\s*(?:ב?מתנה|חינם)/g, '$1');
+export function offerRuns(p, now) {
+  if (!p || !p.desc || p.coupon || NOT_AN_OFFER.test(plainWords(p.desc))) return false;
   if (p.start && p.start > now) return false;
-  if (p.end && p.end < now) return false;
+  return !(p.end && p.end < now);
+}
+/* And one worth telling about in words: open to everyone, and news. One still
+   running in a year is a standing arrangement. */
+export function isPlainOffer(p, now) {
+  if (!offerRuns(p, now) || p.club || /מועדון/.test(p.desc)) return false;
   const yearOn = String(Number(now.slice(0, 4)) + 1) + now.slice(4);
   return !(p.end && p.end > yearOn);
+}
+
+/* What a hundred grams (or a litre, a kilo) costs, set right. Some chains
+   divide by the wrong thing: Fresh Market files the price of one gram under
+   "100 גרם". The package's own quantity, in grams or millilitres, says what
+   it should be, and where the two are a power of ten apart the quantity wins. */
+export function unitPriceOf(it) {
+  const up = it.unitPrice || 0, m = String(it.unit || '').match(/(\d+(?:\.\d+)?)?\s*(קילוגרם|ק["״]ג|גרם|ליטר|מיליליטר|מ["״]ל)/);
+  if (!up || !m || !(it.qty >= 10) || it.weighted) return up;
+  const per = (m[1] ? Number(m[1]) : 1) * (/^ק|^ליטר/.test(m[2]) ? 1000 : 1);
+  const right = it.price / it.qty * per;
+  const off = Math.log10(up / right);
+  return Math.abs(off) > 0.5 && Math.abs(off - Math.round(off)) < 0.03 ? Math.round(right * 100) / 100 : up;
 }
 
 /* A published file's name, read.
