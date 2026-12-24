@@ -22,13 +22,14 @@ export function stuckChains(index, nowMs) {
   return CHAINS.filter(c => {
     const e = byKey.get(c.key);
     return !e || (e.at && nowMs - Date.parse(e.at) > DAYS * 864e5);
-  }).map(c => ({ name: c.name, at: byKey.get(c.key)?.at || null }));
+  }).map(c => ({ key: c.key, name: c.name, at: byKey.get(c.key)?.at || null }));
 }
 
 export function issueBody(stuck) {
   return ['המחירים של הרשתות האלה לא נקראו כבר יותר מיומיים:', '',
     ...stuck.map(c => `- ${c.name}: ${c.at ? `נקראו לאחרונה ב־${c.at.slice(0, 10).split('-').reverse().join('.')}` : 'אין מחירים בכלל'}`),
     '', 'האפליקציה לא מציגה מחירים ישנים של רשת, ולכן היא חסרה בהשוואה. הסיבה כתובה בלוג של הריצה האחרונה (Actions).',
+    ...(stuck.some(c => c.key === 'carrefour') ? ['קרפור נקראת רק מהמחשב בבית. אם היא כאן, כדאי לבדוק שהוא דלוק ומחובר (home/README.md).'] : []),
     'ההודעה מתעדכנת לבד, ונסגרת כשכל הרשתות חוזרות.'].join('\n');
 }
 

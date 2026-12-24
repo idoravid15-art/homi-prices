@@ -25,3 +25,6 @@ the app's own files. The app's tests fail when they differ, so a change to eithe
 both. Nothing here reads or stores anything of a family.
 
 Tests: `node --test tests/*.test.mjs`
+
+Carrefour answers only from Israel, so a computer at home reads it and pushes it to the `home`
+branch; the build takes it from there. Setting it up: `home/README.md`.

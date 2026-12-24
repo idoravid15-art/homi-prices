@@ -86,6 +86,15 @@ jobs:
       - name: What is published
         run: bash scripts/prices-published.sh was
 
+      # Carrefour answers only from Israel: a computer at home reads it and
+      # pushes it to the home branch (home/README.md). Without it, or when it
+      # does not come, the chain stays as published.
+      - name: What came from home
+        run: |
+          if git clone -q --depth 1 -b home "https://github.com/${GITHUB_REPOSITORY}.git" home-files 2>/dev/null; then
+            node scripts/from-home.mjs was home-files
+          else echo "nothing from home"; fi
+
       - name: Build
         # Shufersal has its own job below: its site answers GitHub's runners
         # slowly, and it held every other chain back

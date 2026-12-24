@@ -103,6 +103,9 @@ export function codeShards(catalogs) {
   return shards;
 }
 
+/* Everything published for one chain, by name. */
+export const chainFiles = key => [`${key}.json`, `catalog-${key}.json`, `deals-${key}.json`, `stores/${key}`];
+
 /* A file's own time ("20261224033000", Israel's clock) as a moment. */
 export function stampTime(stamp) {
   const m = String(stamp || '').match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})/);
