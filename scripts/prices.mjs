@@ -31,7 +31,7 @@ import {
   parsePriceFile, parsePromoFile, parseStoresFile, parseFileName, latestByStore, readBytes, isPlainOffer, unitPriceOf
 } from '../app/prices.js';
 import { CHAINS, BASKET, codesOf } from '../app/basket.js';
-import { collectDeals, splitDeals, branchFile, codeShards, stampTime, isDone, doneToday } from './branches.mjs';
+import { chainFiles, collectDeals, splitDeals, branchFile, codeShards, stampTime, isDone, doneToday } from './branches.mjs';
 
 const run = promisify(execFile);
 const CERBERUS = 'url.retail.publishedprices.co.il';
@@ -342,7 +342,7 @@ function shelfFile(chain, shelf, stores, built) {
 function keepChain(dir, chain) {
   const kept = publishedJson(`${chain.key}.json`);
   if (!kept || kept.chain !== chain.id || !kept.stores) return null;
-  for (const name of [`${chain.key}.json`, `catalog-${chain.key}.json`, `deals-${chain.key}.json`, `stores/${chain.key}`]) {
+  for (const name of chainFiles(chain.key)) {
     if (!WAS || !existsSync(join(WAS, name))) continue;
     rmSync(join(dir, name), { recursive: true, force: true });
     cpSync(join(WAS, name), join(dir, name), { recursive: true });
