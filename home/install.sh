@@ -13,6 +13,9 @@ PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 NODE_VERSION=v22.21.1
 stop() { echo; echo "✗ $*"; exit 1; }
 
+# One function, read whole before it runs: the script comes through a pipe, and
+# a command inside it that reads its input would swallow the rest
+main() {
 [ "$(uname)" = Darwin ] || stop "ההתקנה הזאת היא ל־Mac"
 xcode-select -p >/dev/null 2>&1 || { xcode-select --install >/dev/null 2>&1 || true; stop "חסר git. נפתח חלון התקנה של Apple: לאשר, לחכות שיסתיים, ולהריץ שוב את אותה פקודה"; }
 
@@ -50,7 +53,7 @@ echo "4/5 מפתח לשליחה, לריפו הזה בלבד"
 # GitHub's own list of its keys, over https: what the push checks it is talking to
 curl -fsS https://api.github.com/meta | "$DIR/node/bin/node" -e '
   let s = ""; process.stdin.on("data", d => s += d).on("end", () => {
-    for (const k of JSON.parse(s).ssh_keys) console.log("github.com " + k); });' > "$DIR/known_hosts"
+    for (const k of JSON.parse(s).ssh_keys) console.log("github.com " + k); });' > "$DIR/known_hosts" || true
 [ -s "$DIR/known_hosts" ] || stop "GitHub לא ענה. להריץ שוב בעוד כמה דקות"
 [ -f "$DIR/key" ] || ssh-keygen -q -t ed25519 -N '' -C homi-prices-home -f "$DIR/key"
 can_push() {
@@ -58,6 +61,8 @@ can_push() {
     git -C "$DIR/code" push -q --dry-run "git@github.com:$REPO.git" HEAD:refs/heads/home-check 2>"$DIR/key.log"
 }
 until can_push; do
+  [ -z "${asked:-}" ] || { echo; echo "   עוד לא. מה ש־GitHub ענה:"; tail -2 "$DIR/key.log"; }
+  asked=1
   pbcopy < "$DIR/key.pub" || true
   echo
   echo "   המפתח הועתק. בדף שנפתח: מדביקים אותו ב־Key, כותבים שם כלשהו ב־Title,"
@@ -89,3 +94,5 @@ XML
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
 echo; echo "✓ מותקן. המחשב יקרא את קרפור פעם ביום, כשהוא דלוק ומחובר."
+}
+main < /dev/null
